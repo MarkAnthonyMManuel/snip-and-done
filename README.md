@@ -16,7 +16,7 @@ npm run dev
 Apply the SQL in `supabase/migrations/` in order, in the Supabase SQL Editor:
 
 1. `001_fix_rls.sql` removes the open "Public Access" policies. **Without this, anyone with the public anon key can read, edit and delete all data.**
-2. `002_indexes_and_usage_rpc.sql` adds the query index and an atomic usage counter (adjust the `note_id` type to match `notes.id`).
+2. `002_indexes_and_usage_rpc.sql` adds the query index and an atomic usage counter (`notes.id` is a uuid).
 3. `003_owner_not_null.sql` makes `user_id` mandatory. Run only after checking no rows have a NULL owner.
 
 After applying 001, verify with no login:

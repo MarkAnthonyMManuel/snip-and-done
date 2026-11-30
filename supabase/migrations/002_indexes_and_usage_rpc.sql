@@ -3,9 +3,10 @@ create index if not exists notes_user_sort_idx
     on public.notes (user_id, is_pinned desc, created_at desc);
 
 -- Atomic usage counter. SECURITY INVOKER (default) so RLS still applies:
--- a user can only increment their own notes.
--- NOTE: adjust the parameter type (bigint) to match public.notes.id (e.g. uuid).
-create or replace function public.increment_note_usage(note_id bigint)
+-- a user can only increment their own notes. notes.id is a uuid.
+drop function if exists public.increment_note_usage(bigint);
+
+create or replace function public.increment_note_usage(note_id uuid)
 returns integer
 language sql
 security invoker
@@ -17,5 +18,5 @@ as $$
     returning usage_count;
 $$;
 
-revoke all on function public.increment_note_usage(bigint) from public, anon;
-grant execute on function public.increment_note_usage(bigint) to authenticated;
+revoke all on function public.increment_note_usage(uuid) from public, anon;
+grant execute on function public.increment_note_usage(uuid) to authenticated;
