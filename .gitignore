@@ -28,3 +28,6 @@ yarn-error.log*
 # System files
 .DS_Store
 *.pem
+# Generated
+next-env.d.ts
+*.tsbuildinfo

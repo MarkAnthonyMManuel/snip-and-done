@@ -1,1464 +1,697 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import Head from 'next/head';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '../lib/supabase';
 import {
-    Search, Plus, Copy, Settings as SettingsIcon,
-    LayoutDashboard, Bookmark, Trash2, Save, Edit3,
-    Sun, Moon, Download, Upload,
-    LogOut, Mail, Lock, Eye, EyeOff, ChevronLeft, ChevronRight, CheckCircle, X
+    Search, Plus, Copy, Save, Download, Upload, Mail, CheckCircle, AlertCircle, X,
 } from 'lucide-react';
+import {
+    LIMITS, extractVars, applyVars, withSignature, buildQuickEmail, parseTags,
+    collectTags, filterNotes, sortNotes, safeParseJSON, sanitizeImport,
+} from '../lib/snippets';
+import { copyText } from '../lib/clipboard';
+import Modal from '../components/Modal';
+import Sidebar, { TagList } from '../components/Sidebar';
+import NoteCard from '../components/NoteCard';
+import LoginScreen from '../components/LoginScreen';
 
-function extractVars(text) {
-    const matches = text?.match(/{{\s*([^}]+?)\s*}}/g) ?? [];
-    const vars = matches.map((m) => m.replace(/{{|}}/g, '').trim());
-    return Array.from(new Set(vars));
-}
-
-function applyVars(text, values) {
-    return String(text ?? '').replace(/{{\s*([^}]+?)\s*}}/g, (_m, rawKey) => {
-        const key = String(rawKey).trim();
-        const v = String(values?.[key] ?? '').trim();
-        return v !== '' ? v : `[${key}]`;
-    });
-}
-
-function safeParseJSON(raw) {
+function readInitialDark() {
+    // Only the client reads this; the server render shows the loading screen, so there is no hydration mismatch.
+    if (typeof window === 'undefined') return false;
     try {
-        return { ok: true, value: JSON.parse(raw) };
+        const stored = localStorage.getItem('dark_mode');
+        if (stored !== null) return stored === 'true';
+        return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
     } catch {
-        return { ok: false, error: 'Invalid JSON file.' };
+        return false;
     }
 }
 
-export default function CannedNotesApp() {
-    const [mounted, setMounted] = useState(false);
+export default function SnipAndDone() {
+    // ---- auth / theme ----
+    const [authReady, setAuthReady] = useState(false);
     const [user, setUser] = useState(null);
-    const [authEmail, setAuthEmail] = useState('');
-    const [authPassword, setAuthPassword] = useState('');
-    const [showPassword, setShowPassword] = useState(false);
+    const userId = user?.id;
+    const [isDark, setIsDark] = useState(readInitialDark);
 
-    const [view, setView] = useState('notes');
+    // ---- data ----
     const [notes, setNotes] = useState([]);
+    const [loading, setLoading] = useState(true);
+    const [loadError, setLoadError] = useState('');
+    const [signature, setSignature] = useState('');
+    const [sigDraft, setSigDraft] = useState('');
+
+    // ---- ui ----
+    const [view, setView] = useState('notes');
     const [search, setSearch] = useState('');
-
-    const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+    const [selectedTagKeys, setSelectedTagKeys] = useState([]);
     const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
-    const [editingNote, setEditingNote] = useState(null);
+    const [tagsDialogOpen, setTagsDialogOpen] = useState(false);
 
-    const [activeNoteForVars, setActiveNoteForVars] = useState(null);
+    const [editorOpen, setEditorOpen] = useState(false);
+    const [editingNote, setEditingNote] = useState(null);
+    const [formError, setFormError] = useState('');
+    const [isSavingNote, setIsSavingNote] = useState(false);
+    const [isSavingSig, setIsSavingSig] = useState(false);
+
+    const [deleteTarget, setDeleteTarget] = useState(null);
+    const [varNote, setVarNote] = useState(null);
     const [varValues, setVarValues] = useState({});
     const varInputRefs = useRef([]);
 
-    const [signature, setSignature] = useState('');
-    const [isDark, setIsDark] = useState(false);
-
-    const [showToast, setShowToast] = useState(false);
-    const toastTimer = useRef(null);
-
-    const [isSavingSig, setIsSavingSig] = useState(false);
-    const [isSavingNote, setIsSavingNote] = useState(false);
-
-    const [hoveredSnippet, setHoveredSnippet] = useState(null);
-
-    const [isQuickEmailOpen, setIsQuickEmailOpen] = useState(false);
-    const [quickCustomerName, setQuickCustomerName] = useState('');
+    const [quickOpen, setQuickOpen] = useState(false);
+    const [quickName, setQuickName] = useState('');
     const [quickBody, setQuickBody] = useState('');
 
-    const showCopiedToast = () => {
-        setShowToast(true);
-        if (toastTimer.current) clearTimeout(toastTimer.current);
-        toastTimer.current = setTimeout(() => setShowToast(false), 2000);
-    };
+    const [toasts, setToasts] = useState([]);
+    const toastTimers = useRef(new Set());
 
-    const closeVarsModal = () => {
-        setActiveNoteForVars(null);
-        setVarValues({});
-        varInputRefs.current = [];
-    };
+    const notify = useCallback((message, kind = 'success') => {
+        const id = `${Date.now()}-${Math.random()}`;
+        setToasts((t) => [...t.slice(-2), { id, message, kind }]);
+        const timer = setTimeout(() => {
+            setToasts((t) => t.filter((x) => x.id !== id));
+            toastTimers.current.delete(timer);
+        }, kind === 'error' ? 6000 : 2500);
+        toastTimers.current.add(timer);
+    }, []);
 
-    const handleVarKeyDown = (e, index) => {
-        if (!activeNoteForVars) return;
+    const resetSession = useCallback(() => {
+        setNotes([]); setSignature(''); setSigDraft(''); setView('notes');
+        setSelectedTagKeys([]); setSearch(''); setLoading(true); setLoadError('');
+    }, []);
 
-        if (e.key === 'Escape') {
-            e.preventDefault();
-            closeVarsModal();
-            return;
-        }
-
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            const isLast = index === activeNoteForVars.vars.length - 1;
-            if (!isLast) {
-                varInputRefs.current[index + 1]?.focus();
-                return;
-            }
-            void finalizeCopy(
-                activeNoteForVars.id,
-                activeNoteForVars.content,
-                activeNoteForVars.usage_count ?? 0
-            );
-        }
-    };
-
-    const openQuickEmail = () => {
-        setQuickCustomerName('');
-        setQuickBody('');
-        setIsQuickEmailOpen(true);
-    };
-
-    const closeQuickEmail = () => {
-        setIsQuickEmailOpen(false);
-        setQuickCustomerName('');
-        setQuickBody('');
-    };
-
-    const buildQuickEmailText = () => {
-        const name = quickCustomerName.trim() || 'Customer';
-        const body = quickBody.trim();
-        return `Hi ${name},\n\n${body}\n\n${signature}`.trim();
-    };
-
-    const copyQuickEmail = async () => {
-        try {
-            if (!navigator?.clipboard) {
-                alert('Clipboard is not available in this browser.');
-                return;
-            }
-            await navigator.clipboard.writeText(buildQuickEmailText());
-            showCopiedToast();
-            closeQuickEmail();
-        } catch (err) {
-            console.error(err);
-            alert('Failed to copy email.');
-        }
-    };
-
+    // ---- bootstrap: session ----
     useEffect(() => {
-        const handler = (e) => {
-            if (!isQuickEmailOpen) return;
-
-            if (e.key === "Escape") closeQuickEmail();
-
-            if (e.ctrlKey && e.key === "Enter") {
-                e.preventDefault();
-                copyQuickEmail();
-            }
-        };
-
-        window.addEventListener("keydown", handler);
-        return () => window.removeEventListener("keydown", handler);
-    }, [isQuickEmailOpen]);
-
-    useEffect(() => {
-        setMounted(true);
-
-        try {
-            const localDark = typeof window !== 'undefined' && localStorage.getItem('dark_mode') === 'true';
-            setIsDark(Boolean(localDark));
-        } catch (e) {
-            console.error(e);
-        }
-
-        supabase.auth.getSession().then(({ data, error }) => {
-            if (!error) setUser(data.session?.user ?? null);
-        });
+        let active = true;
+        supabase.auth.getSession()
+            .then(({ data, error }) => {
+                if (!active) return;
+                if (!error) setUser(data.session?.user ?? null);
+                setAuthReady(true);
+            })
+            .catch(() => active && setAuthReady(true));
 
         const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
             setUser(session?.user ?? null);
+            if (!session) resetSession(); // signed out or session expired: drop all cached data
+            setAuthReady(true);
         });
 
+        const timers = toastTimers.current;
         return () => {
+            active = false;
             listener?.subscription?.unsubscribe?.();
-            if (toastTimer.current) clearTimeout(toastTimer.current);
+            timers.forEach(clearTimeout);
         };
-    }, []);
+    }, [resetSession]);
 
     useEffect(() => {
-        if (!user?.id) return;
-        void fetchData();
-    }, [user?.id]);
-
-    const fetchData = async () => {
-        if (!user?.id) return;
-
-        const { data: allNotes, error: notesErr } = await supabase
-            .from('notes')
-            .select('*')
-            .eq('user_id', user.id)
-            .order('is_pinned', { ascending: false })
-            .order('created_at', { ascending: false });
-
-        if (notesErr) {
-            console.error(notesErr);
-            alert(`Failed to load notes: ${notesErr.message}`);
-            return;
-        }
-
-        const { data: sigData, error: sigErr } = await supabase
-            .from('signatures')
-            .select('content')
-            .eq('user_id', user.id)
-            .maybeSingle();
-
-        if (sigErr) console.error(sigErr);
-
-        setNotes(allNotes ?? []);
-        setSignature(sigData?.content ?? '');
-    };
-
-    const handleLogin = async (e) => {
-        e.preventDefault();
-        const { error } = await supabase.auth.signInWithPassword({
-            email: authEmail,
-            password: authPassword,
-        });
-        if (error) alert(error.message);
-    };
-
-    const handleLogout = async () => {
-        await supabase.auth.signOut();
-        setNotes([]);
-        setSignature('');
-        setView('notes');
-    };
+        document.documentElement.classList.toggle('dark', isDark);
+    }, [isDark]);
 
     const toggleDarkMode = () => {
-        const newDark = !isDark;
-        setIsDark(newDark);
-        if (typeof window !== 'undefined') {
-            localStorage.setItem('dark_mode', String(newDark));
-        }
+        const next = !isDark;
+        setIsDark(next);
+        try { localStorage.setItem('dark_mode', String(next)); } catch { /* ignore */ }
     };
 
-    const exportData = () => {
-        const payload = {
-            exported_at: new Date().toISOString(),
-            notes,
-            signature,
-        };
+    // ---- data loading ----
+    const fetchSeq = useRef(0);
+    const fetchNotes = useCallback(() => {
+        if (!userId) return Promise.resolve();
+        const seq = ++fetchSeq.current;
+        return supabase
+            .from('notes')
+            .select('*')
+            .eq('user_id', userId)
+            .order('is_pinned', { ascending: false })
+            .order('created_at', { ascending: false })
+            .then(({ data, error }) => {
+                if (seq !== fetchSeq.current) return; // a newer request superseded this one
+                if (error) {
+                    console.error(error);
+                    setLoadError(error.message);
+                } else {
+                    setLoadError('');
+                    setNotes(data ?? []);
+                }
+                setLoading(false);
+            });
+    }, [userId]);
 
-        const a = document.createElement('a');
-        a.href =
-            'data:application/json;charset=utf-8,' +
-            encodeURIComponent(JSON.stringify(payload, null, 2));
-        a.download = `snip_done_backup_${new Date().toISOString().slice(0, 10)}.json`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+    useEffect(() => {
+        if (!userId) return;
+        void fetchNotes();
+        supabase.from('signatures').select('content').eq('user_id', userId).maybeSingle()
+            .then(({ data, error }) => {
+                if (error) return console.error(error);
+                setSignature(data?.content ?? '');
+                setSigDraft(data?.content ?? '');
+            });
+    }, [userId, fetchNotes]);
+
+    // ---- tags ----
+    const allTags = useMemo(() => collectTags(notes), [notes]);
+
+    // Selections for tags that no longer exist (after an edit or delete) are ignored.
+    const selectedTags = useMemo(
+        () => (loading ? selectedTagKeys : selectedTagKeys.filter((k) => allTags.some((t) => t.key === k))),
+        [selectedTagKeys, allTags, loading]
+    );
+
+    const toggleTag = (key) => {
+        setSelectedTagKeys((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+        if (view === 'settings') setView('notes');
+    };
+    const clearTags = () => setSelectedTagKeys([]);
+
+    const filteredNotes = useMemo(
+        () => filterNotes(notes, { view, search, selectedTags }),
+        [notes, view, search, selectedTags]
+    );
+    const tagLabel = (key) => allTags.find((t) => t.key === key)?.tag ?? key;
+
+    // ---- auth actions ----
+    const handleLogin = async (email, password) => {
+        const { error } = await supabase.auth.signInWithPassword({ email, password });
+        return error ? error.message : '';
+    };
+    const handleLogout = async () => {
+        await supabase.auth.signOut();
     };
 
-    const importData = async (e) => {
-        const file = e.target.files?.[0];
-        if (!file || !user?.id) return;
-
-        const reader = new FileReader();
-        reader.onload = async (event) => {
-            const raw = String(event.target?.result ?? '');
-            const parsed = safeParseJSON(raw);
-            if (!parsed.ok) return alert(parsed.error);
-
-            const incomingNotes = Array.isArray(parsed.value?.notes) ? parsed.value.notes : parsed.value;
-            if (!Array.isArray(incomingNotes)) return alert('Backup format not recognized.');
-
-            const cleanNotes = incomingNotes
-                .filter((n) => n && typeof n.title === 'string' && typeof n.content === 'string')
-                .map((n) => ({
-                    title: n.title,
-                    content: n.content,
-                    tags: Array.isArray(n.tags) ? n.tags.map((t) => String(t).trim()).filter(Boolean) : [],
-                    is_pinned: Boolean(n.is_pinned),
-                    usage_count: typeof n.usage_count === 'number' ? n.usage_count : 0,
-                    user_id: user.id,
-                }));
-
-            if (!cleanNotes.length) return alert('No valid notes found in backup.');
-
-            const { error } = await supabase.from('notes').insert(cleanNotes);
-            if (error) {
-                console.error(error);
-                return alert(`Import failed: ${error.message}`);
-            }
-
-            const sig = typeof parsed.value?.signature === 'string' ? parsed.value.signature : null;
-            if (sig !== null) {
-                await supabase
-                    .from('signatures')
-                    .upsert({ user_id: user.id, content: sig }, { onConflict: 'user_id' });
-            }
-
-            await fetchData();
-            alert('Backup restored! 🍊');
-            e.target.value = '';
-        };
-
-        reader.readAsText(file);
-    };
-
-    const openNewNote = () => {
-        setEditingNote(null);
-        setIsDrawerOpen(true);
-    };
-
-    const openEditNote = (note) => {
+    // ---- note actions ----
+    const openEditor = (note = null) => {
         setEditingNote(note);
-        setIsDrawerOpen(true);
+        setFormError('');
+        setEditorOpen(true);
     };
-
-    const closeDrawer = () => {
-        setIsDrawerOpen(false);
+    const closeEditor = () => {
+        setEditorOpen(false);
         setEditingNote(null);
+        setFormError('');
     };
 
     const handleSaveNote = async (e) => {
         e.preventDefault();
-        if (!user?.id) return;
+        if (!userId || isSavingNote) return;
+
+        const form = new FormData(e.currentTarget);
+        const title = String(form.get('title') ?? '').trim();
+        const content = String(form.get('content') ?? '');
+        const tags = parseTags(form.get('tags'));
+
+        if (!title) return setFormError('Title is required.');
+        if (!content.trim()) return setFormError('Content is required.');
 
         setIsSavingNote(true);
-
-        const formData = new FormData(e.currentTarget);
-        const title = String(formData.get('title') ?? '').trim();
-        const content = String(formData.get('content') ?? '');
-        const tagsRaw = String(formData.get('tags') ?? '');
-
-        const noteData = {
-            title,
-            content,
-            tags: tagsRaw.split(',').map((t) => t.trim()).filter(Boolean),
-            user_id: user.id,
-        };
-
+        setFormError('');
         try {
-            if (!title) {
-                alert('Title is required.');
-                return;
-            }
+            const noteData = { title, content, tags, user_id: userId };
+            const { error } = editingNote
+                ? await supabase.from('notes').update(noteData).eq('id', editingNote.id).eq('user_id', userId)
+                : await supabase.from('notes').insert([{ ...noteData, is_pinned: false, usage_count: 0 }]);
+            if (error) throw error;
 
-            if (editingNote) {
-                const { error } = await supabase
-                    .from('notes')
-                    .update(noteData)
-                    .eq('id', editingNote.id)
-                    .eq('user_id', user.id);
-                if (error) throw error;
-            } else {
-                const { error } = await supabase
-                    .from('notes')
-                    .insert([{ ...noteData, is_pinned: false, usage_count: 0 }]);
-                if (error) throw error;
-            }
-
-            closeDrawer();
-            await fetchData();
+            closeEditor();
+            notify(editingNote ? 'Template updated' : 'Template created');
+            await fetchNotes();
         } catch (err) {
             console.error(err);
-            alert(`Save failed: ${err?.message ?? 'Unknown error'}`);
+            setFormError(`Save failed: ${err?.message ?? 'Unknown error'}`);
         } finally {
             setIsSavingNote(false);
         }
     };
 
     const togglePin = async (note) => {
-        const { error } = await supabase
-            .from('notes')
-            .update({ is_pinned: !note.is_pinned })
-            .eq('id', note.id)
-            .eq('user_id', user.id);
-
-        if (error) return alert(`Pin failed: ${error.message}`);
-        await fetchData();
+        const next = !note.is_pinned;
+        setNotes((prev) => sortNotes(prev.map((n) => (n.id === note.id ? { ...n, is_pinned: next } : n))));
+        const { error } = await supabase.from('notes').update({ is_pinned: next }).eq('id', note.id).eq('user_id', userId);
+        if (error) {
+            setNotes((prev) => sortNotes(prev.map((n) => (n.id === note.id ? { ...n, is_pinned: note.is_pinned } : n))));
+            notify(`Could not update favorite: ${error.message}`, 'error');
+        }
     };
 
-    const deleteNote = async (note) => {
-        if (!confirm('Delete this template?')) return;
+    const confirmDelete = async () => {
+        const note = deleteTarget;
+        setDeleteTarget(null);
+        if (!note) return;
+        setNotes((prev) => prev.filter((n) => n.id !== note.id));
+        const { error } = await supabase.from('notes').delete().eq('id', note.id).eq('user_id', userId);
+        if (error) {
+            notify(`Delete failed: ${error.message}`, 'error');
+            await fetchNotes();
+        } else {
+            notify('Template deleted');
+        }
+    };
 
-        const { error } = await supabase
+    // ---- copy flow ----
+    const bumpUsage = async (note) => {
+        setNotes((prev) => prev.map((n) => (n.id === note.id ? { ...n, usage_count: (n.usage_count ?? 0) + 1 } : n)));
+        // Atomic increment (migration 002). Falls back to read-modify-write if it is not installed yet.
+        const { error } = await supabase.rpc('increment_note_usage', { note_id: note.id });
+        if (!error) return;
+        const { error: fallbackErr } = await supabase
             .from('notes')
-            .delete()
+            .update({ usage_count: (note.usage_count ?? 0) + 1 })
             .eq('id', note.id)
-            .eq('user_id', user.id);
+            .eq('user_id', userId);
+        if (fallbackErr) console.error(fallbackErr);
+    };
 
-        if (error) return alert(`Delete failed: ${error.message}`);
-        await fetchData();
+    const finalizeCopy = async (note, values) => {
+        try {
+            await copyText(withSignature(applyVars(note.content, values), signature));
+        } catch (err) {
+            console.error(err);
+            notify('Could not copy. Check that the browser allows clipboard access.', 'error');
+            return;
+        }
+        setVarNote(null);
+        setVarValues({});
+        notify('Copied to clipboard');
+        void bumpUsage(note);
     };
 
     const handleCopyRequest = (note) => {
         const vars = extractVars(note.content);
-        if (vars.length > 0) {
-            setActiveNoteForVars({ ...note, vars });
-            setVarValues({});
+        if (vars.length) {
             varInputRefs.current = [];
+            setVarValues({});
+            setVarNote({ ...note, vars });
         } else {
-            void finalizeCopy(note.id, note.content, note.usage_count ?? 0);
+            void finalizeCopy(note, {});
         }
     };
 
-    const finalizeCopy = async (noteId, text, currentCount) => {
-        if (!user?.id) return;
+    const onVarKeyDown = (e, index) => {
+        if (e.key !== 'Enter') return;
+        if (index < varNote.vars.length - 1) {
+            e.preventDefault(); // move on instead of submitting early
+            varInputRefs.current[index + 1]?.focus();
+        }
+    };
 
+    // ---- quick email ----
+    const copyQuickEmail = async () => {
+        if (!quickBody.trim()) return notify('Write a message first.', 'error');
         try {
-            if (!navigator?.clipboard) {
-                alert('Clipboard is not available in this browser.');
-                return;
-            }
-
-            const processed = applyVars(text, varValues);
-            await navigator.clipboard.writeText(`${processed}\n\n${signature}`.trim());
-
-            const { error } = await supabase
-                .from('notes')
-                .update({ usage_count: (currentCount ?? 0) + 1 })
-                .eq('id', noteId)
-                .eq('user_id', user.id);
-
-            if (error) console.error(error);
-
-            showCopiedToast();
-            closeVarsModal();
-            await fetchData();
+            await copyText(buildQuickEmail({ name: quickName, body: quickBody, signature }));
         } catch (err) {
             console.error(err);
-            alert('Failed to copy snippet.');
+            return notify('Could not copy. Check that the browser allows clipboard access.', 'error');
+        }
+        setQuickOpen(false);
+        setQuickName('');
+        setQuickBody('');
+        notify('Email copied to clipboard');
+    };
+
+    // ---- settings ----
+    const saveSignature = async () => {
+        setIsSavingSig(true);
+        const { error } = await supabase
+            .from('signatures')
+            .upsert({ user_id: userId, content: sigDraft }, { onConflict: 'user_id' });
+        setIsSavingSig(false);
+        if (error) return notify(`Signature save failed: ${error.message}`, 'error');
+        setSignature(sigDraft);
+        notify('Signature saved');
+    };
+
+    const exportData = () => {
+        const payload = {
+            exported_at: new Date().toISOString(),
+            notes: notes.map(({ title, content, tags, is_pinned, usage_count, created_at }) => (
+                { title, content, tags, is_pinned, usage_count, created_at }
+            )),
+            signature,
+        };
+        const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `snip_done_backup_${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        notify('Backup downloaded');
+    };
+
+    const importData = async (e) => {
+        const input = e.target;
+        const file = input.files?.[0];
+        try {
+            if (!file || !userId) return;
+            if (file.size > LIMITS.IMPORT_BYTES) {
+                return notify(`File is too large (limit ${LIMITS.IMPORT_BYTES / 1024 / 1024} MB).`, 'error');
+            }
+            const parsed = safeParseJSON(await file.text());
+            if (!parsed.ok) return notify(parsed.error, 'error');
+
+            const result = sanitizeImport(parsed.value, notes);
+            if (result.error) return notify(result.error, 'error');
+
+            const skipped = [
+                result.skippedDuplicates && `${result.skippedDuplicates} duplicate`,
+                result.skippedInvalid && `${result.skippedInvalid} invalid`,
+            ].filter(Boolean).join(', ');
+
+            if (!result.notes.length) {
+                return notify(`Nothing new to import${skipped ? ` (${skipped} skipped)` : ''}.`, 'error');
+            }
+
+            const rows = result.notes.map((n) => ({ ...n, user_id: userId }));
+            const { error } = await supabase.from('notes').insert(rows);
+            if (error) return notify(`Import failed: ${error.message}`, 'error');
+
+            let sigMsg = '';
+            if (result.signature?.trim()) {
+                const { error: sigErr } = await supabase
+                    .from('signatures')
+                    .upsert({ user_id: userId, content: result.signature }, { onConflict: 'user_id' });
+                if (sigErr) sigMsg = ' Signature could not be restored.';
+                else { setSignature(result.signature); setSigDraft(result.signature); }
+            }
+
+            await fetchNotes();
+            notify(`Imported ${rows.length} snippet${rows.length === 1 ? '' : 's'}${skipped ? ` (${skipped} skipped)` : ''}.${sigMsg}`);
+        } catch (err) {
+            console.error(err);
+            notify('Import failed. The file could not be read.', 'error');
+        } finally {
+            input.value = ''; // allow re-selecting the same file
         }
     };
 
-    const filteredNotes = useMemo(() => {
-        const q = search.trim().toLowerCase();
-
-        return notes
-            .filter((n) => (view === 'pinned' ? n.is_pinned : true))
-            .filter((n) => {
-                if (!q) return true;
-                const hay = [n.title ?? '', n.content ?? '', ...(n.tags ?? [])].join(' ').toLowerCase();
-                return hay.includes(q);
-            });
-    }, [notes, search, view]);
-
-    if (!mounted) return null;
+    // ---- render ----
+    if (!authReady) return <div className="boot" role="status">Loading...</div>;
 
     if (!user) {
         return (
-            <>
-                <Head><title>Snip & Done</title></Head>
-                <div className={`app-shell ${isDark ? 'dark' : ''}`}>
-                    <div className="auth-page">
-                        <div className="auth-card">
-                            <div className="auth-logo">SNIP<span>&</span>DONE</div>
-                            <h1>Agent Login</h1>
-                            <p>Access your templates</p>
-
-                            <form className="auth-form" onSubmit={handleLogin}>
-                                <div className="field">
-                                    <label><Mail size={14} /> Email Address</label>
-                                    <input
-                                        type="email"
-                                        value={authEmail}
-                                        onChange={(e) => setAuthEmail(e.target.value)}
-                                        required
-                                    />
-                                </div>
-
-                                <div className="field">
-                                    <label><Lock size={14} /> Password</label>
-                                    <div className="password-wrapper">
-                                        <input
-                                            type={showPassword ? 'text' : 'password'}
-                                            value={authPassword}
-                                            onChange={(e) => setAuthPassword(e.target.value)}
-                                            required
-                                        />
-                                        <button
-                                            type="button"
-                                            className="eye-btn"
-                                            onClick={() => setShowPassword((v) => !v)}
-                                        >
-                                            {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
-                                        </button>
-                                    </div>
-                                </div>
-
-                                <button type="submit" className="login-submit-btn">Sign In</button>
-                            </form>
-                        </div>
-                    </div>
-                </div>
-
-                <style jsx global>{`
-          :root {
-            --bg: #fffaf5;
-            --side: #ffffff;
-            --card: #ffffff;
-            --text: #2d3748;
-            --dim: #718096;
-            --border: #edf2f7;
-            --in: #ffffff;
-          }
-          .dark {
-            --bg: #0b0e14;
-            --side: #151921;
-            --card: #1c212c;
-            --text: #e2e8f0;
-            --dim: #94a3b8;
-            --border: #2d3748;
-            --in: #0b0e14;
-          }
-          body {
-            margin: 0;
-            font-family: Arial, sans-serif;
-            background: var(--bg);
-            color: var(--text);
-          }
-          .app-shell {
-            min-height: 100vh;
-            background: var(--bg);
-            color: var(--text);
-          }
-          .auth-page {
-            min-height: 100vh;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            padding: 40px 20px;
-            box-sizing: border-box;
-          }
-          .auth-card {
-            background: var(--side);
-            padding: 50px 40px;
-            border-radius: 32px;
-            width: 100%;
-            max-width: 400px;
-            border: 1px solid var(--border);
-            text-align: center;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.1);
-          }
-          .auth-logo {
-            font-size: 28px;
-            font-weight: 900;
-            margin-bottom: 8px;
-            font-style: italic;
-          }
-          .auth-logo span { color: #f97316; }
-          .auth-form {
-            display: flex;
-            flex-direction: column;
-            gap: 20px;
-            text-align: left;
-            margin-top: 30px;
-          }
-          .field {
-            margin-bottom: 12px;
-          }
-          .field label {
-            display: block;
-            font-size: 11px;
-            font-weight: 700;
-            color: #f97316;
-            text-transform: uppercase;
-            margin-bottom: 8px;
-          }
-          .field input, .field textarea {
-            width: 100%;
-            padding: 14px;
-            border-radius: 12px;
-            border: 2px solid var(--border);
-            background: var(--bg);
-            color: var(--text);
-            outline: none;
-            box-sizing: border-box;
-          }
-          .password-wrapper { position: relative; }
-          .eye-btn {
-            position: absolute;
-            right: 12px;
-            top: 12px;
-            background: none;
-            border: none;
-            color: var(--dim);
-            cursor: pointer;
-          }
-          .login-submit-btn {
-            background: #f97316;
-            color: white;
-            border: none;
-            padding: 16px;
-            border-radius: 14px;
-            font-weight: 700;
-            cursor: pointer;
-            margin-top: 10px;
-          }
-        `}</style>
-            </>
+            <div className="app-shell">
+                <LoginScreen onLogin={handleLogin} />
+            </div>
         );
     }
 
+    const isLibraryView = view !== 'settings';
+    const title = view === 'pinned' ? 'Favorites' : 'Library';
+    const hasFilters = Boolean(search.trim()) || selectedTags.length > 0;
+    const sigDirty = sigDraft !== signature;
+    const quickPreview = buildQuickEmail({ name: quickName, body: quickBody, signature });
+
     return (
-        <>
-            <Head><title>Snip & Done</title></Head>
+        <div className="app-shell">
+            <a href="#main" className="skip-link">Skip to content</a>
 
-            <div className={`app-shell ${isDark ? 'dark' : ''}`}>
-                <aside className={`sidebar ${isSidebarCollapsed ? 'collapsed' : ''}`}>
-                    <div className="logo-container">
-                        <div className="logo">
-                            {isSidebarCollapsed ? <span>S</span> : <>SNIP<span>&</span>DONE</>}
-                        </div>
-                        <button
-                            className="collapse-toggle"
-                            onClick={() => setIsSidebarCollapsed((v) => !v)}
-                        >
-                            {isSidebarCollapsed ? <ChevronRight size={16} /> : <ChevronLeft size={16} />}
-                        </button>
-                    </div>
+            <Sidebar
+                view={view}
+                setView={setView}
+                collapsed={isSidebarCollapsed}
+                setCollapsed={setIsSidebarCollapsed}
+                isDark={isDark}
+                onToggleTheme={toggleDarkMode}
+                onLogout={handleLogout}
+                tags={allTags}
+                selectedTags={selectedTags}
+                onToggleTag={toggleTag}
+                onClearTags={clearTags}
+                onOpenTagsDialog={() => setTagsDialogOpen(true)}
+            />
 
-                    <nav className="nav-group">
-                        <button className={`nav-btn ${view === 'notes' ? 'active' : ''}`} onClick={() => setView('notes')}>
-                            <LayoutDashboard size={18} />
-                            {!isSidebarCollapsed && <span>Library</span>}
-                        </button>
-
-                        <button className={`nav-btn ${view === 'pinned' ? 'active' : ''}`} onClick={() => setView('pinned')}>
-                            <Bookmark size={18} />
-                            {!isSidebarCollapsed && <span>Favorites</span>}
-                        </button>
-
-                        <button className={`nav-btn ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}>
-                            <SettingsIcon size={18} />
-                            {!isSidebarCollapsed && <span>Settings</span>}
-                        </button>
-
-                        <div className="nav-divider" />
-
-                        <button className="nav-btn" onClick={toggleDarkMode}>
-                            {isDark ? <Sun size={18} /> : <Moon size={18} />}
-                            {!isSidebarCollapsed && <span>Theme</span>}
-                        </button>
-
-                        <button className="nav-btn logout-red" onClick={handleLogout}>
-                            <LogOut size={18} />
-                            {!isSidebarCollapsed && <span>Sign Out</span>}
-                        </button>
-                    </nav>
-                </aside>
-
-                <main className={`main-content ${isSidebarCollapsed ? 'expanded' : ''}`}>
-                    {view === 'settings' ? (
-                        <div>
-                            <h1 className="view-title">Settings</h1>
-
-                            <div className="settings-card">
-                                <div className="setting-item">
-                                    <label className="field-label">Universal Signature</label>
-                                    <textarea
-                                        className="sig-textarea"
-                                        value={signature}
-                                        onChange={(e) => setSignature(e.target.value)}
-                                        rows={6}
-                                    />
-
-                                    <button
-                                        className="primary-btn"
-                                        disabled={isSavingSig}
-                                        onClick={async () => {
-                                            setIsSavingSig(true);
-                                            const { error } = await supabase
-                                                .from('signatures')
-                                                .upsert({ user_id: user.id, content: signature }, { onConflict: 'user_id' });
-                                            setIsSavingSig(false);
-                                            if (error) return alert(`Signature save failed: ${error.message}`);
-                                            alert('Signature saved!');
-                                        }}
-                                    >
-                                        <Save size={18} /> {isSavingSig ? 'Saving...' : 'Save Signature'}
+            <main id="main" tabIndex={-1} className={`main-content ${isSidebarCollapsed ? 'expanded' : ''}`}>
+                {!isLibraryView ? (
+                    <div>
+                        <h1 className="view-title">Settings</h1>
+                        <div className="settings-card" style={{ marginTop: 18 }}>
+                            <div className="setting-item">
+                                <label htmlFor="signature" className="field-label">Universal signature</label>
+                                <textarea
+                                    id="signature"
+                                    className="sig-textarea"
+                                    value={sigDraft}
+                                    onChange={(e) => setSigDraft(e.target.value)}
+                                    rows={6}
+                                    maxLength={2000}
+                                    aria-describedby="sig-hint"
+                                />
+                                <p id="sig-hint" className="field-hint">Appended to every snippet you copy and to Quick Email.</p>
+                                <div className="action-row" style={{ marginTop: 12 }}>
+                                    <button type="button" className="primary-btn" disabled={isSavingSig || !sigDirty} onClick={saveSignature}>
+                                        <Save size={18} aria-hidden="true" /> {isSavingSig ? 'Saving...' : 'Save signature'}
                                     </button>
-                                </div>
-
-                                <div className="setting-item border-top">
-                                    <label className="field-label">Backup & Recovery</label>
-                                    <div className="action-row">
-                                        <button className="outline-btn" onClick={exportData}>
-                                            <Download size={18} /> Export JSON
-                                        </button>
-                                        <label className="outline-btn cursor-pointer">
-                                            <Upload size={18} /> Import Backup
-                                            <input type="file" hidden accept=".json" onChange={importData} />
-                                        </label>
-                                    </div>
+                                    {sigDirty && <span className="dirty-note">Unsaved changes</span>}
                                 </div>
                             </div>
-                        </div>
-                    ) : (
-                        <div>
-                            <header className="main-header">
-                                <h1 className="view-title">
-                                    {view.toUpperCase()} <span className="orange-text">SNIPPETS</span>
-                                </h1>
 
-                                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                                    <button className="outline-btn" onClick={openQuickEmail}>
-                                        <Mail size={18} /> Quick Email
+                            <div className="setting-item border-top">
+                                <span className="field-label">Backup &amp; recovery</span>
+                                <div className="action-row">
+                                    <button type="button" className="outline-btn" onClick={exportData}>
+                                        <Download size={18} aria-hidden="true" /> Export JSON
                                     </button>
-                                    <button className="primary-btn" onClick={openNewNote}>
-                                        <Plus size={20} /> New Template
-                                    </button>
+                                    <label className="outline-btn" style={{ cursor: 'pointer' }}>
+                                        <Upload size={18} aria-hidden="true" /> Import backup
+                                        <input type="file" className="sr-only" accept=".json,application/json" onChange={importData} />
+                                    </label>
                                 </div>
-                            </header>
+                                <p className="field-hint">Import skips snippets that already exist (same title and content).</p>
+                            </div>
+                        </div>
+                    </div>
+                ) : (
+                    <div>
+                        <header className="main-header">
+                            <div>
+                                <h1 className="view-title">{title}</h1>
+                                <p className="view-sub" aria-live="polite">
+                                    {loading ? 'Loading...' : `${filteredNotes.length} of ${view === 'pinned' ? notes.filter((n) => n.is_pinned).length : notes.length} snippets`}
+                                </p>
+                            </div>
+                            <div className="header-actions">
+                                <button type="button" className="outline-btn" onClick={() => setQuickOpen(true)}>
+                                    <Mail size={18} aria-hidden="true" /> Quick Email
+                                </button>
+                                <button type="button" className="primary-btn" onClick={() => openEditor()}>
+                                    <Plus size={20} aria-hidden="true" /> New Template
+                                </button>
+                            </div>
+                        </header>
 
-                            <div className="search-box">
-                                <Search className="search-icon" size={20} />
+                        <div className="search-box">
+                            <Search className="search-icon" size={20} aria-hidden="true" />
+                            <input
+                                className="search-input"
+                                type="search"
+                                aria-label="Search snippets"
+                                placeholder="Search title, content, tags..."
+                                value={search}
+                                onChange={(e) => setSearch(e.target.value)}
+                            />
+                        </div>
+
+                        {selectedTags.length > 0 && (
+                            <div className="filter-bar" role="group" aria-label="Active tag filters">
+                                <span className="filter-label">Tags:</span>
+                                {selectedTags.map((k) => (
+                                    <button key={k} type="button" className="filter-chip" onClick={() => toggleTag(k)} aria-label={`Remove tag filter ${tagLabel(k)}`}>
+                                        #{tagLabel(k)} <X size={14} aria-hidden="true" />
+                                    </button>
+                                ))}
+                                <button type="button" className="link-btn" onClick={clearTags}>Clear all</button>
+                            </div>
+                        )}
+
+                        {loadError && (
+                            <div className="error-banner" role="alert">
+                                <span>Could not load your snippets: {loadError}</span>
+                                <button type="button" className="outline-btn" onClick={() => { setLoading(true); void fetchNotes(); }}>Retry</button>
+                            </div>
+                        )}
+
+                        <div className="notes-grid" aria-busy={loading}>
+                            {loading && !loadError && Array.from({ length: 6 }, (_, i) => <div key={i} className="skeleton" aria-hidden="true" />)}
+
+                            {!loading && !loadError && filteredNotes.length === 0 && (
+                                <div className="empty-state">
+                                    {hasFilters ? (
+                                        <>
+                                            <h2>No snippets match</h2>
+                                            <p>Try a different search or remove a tag filter.</p>
+                                            <button type="button" className="outline-btn" style={{ margin: '0 auto' }} onClick={() => { setSearch(''); clearTags(); }}>
+                                                Clear search &amp; tags
+                                            </button>
+                                        </>
+                                    ) : view === 'pinned' ? (
+                                        <>
+                                            <h2>No favorites yet</h2>
+                                            <p>Use the bookmark icon on a snippet to keep it here for quick access.</p>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <h2>Your library is empty</h2>
+                                            <p>Create your first template. Use {'{{placeholders}}'} for parts you fill in each time.</p>
+                                            <button type="button" className="primary-btn" style={{ margin: '0 auto' }} onClick={() => openEditor()}>
+                                                <Plus size={18} aria-hidden="true" /> New Template
+                                            </button>
+                                        </>
+                                    )}
+                                </div>
+                            )}
+
+                            {!loading && filteredNotes.map((note) => (
+                                <NoteCard
+                                    key={note.id}
+                                    note={note}
+                                    selectedTags={selectedTags}
+                                    onPin={togglePin}
+                                    onEdit={openEditor}
+                                    onDelete={setDeleteTarget}
+                                    onCopy={handleCopyRequest}
+                                    onToggleTag={toggleTag}
+                                />
+                            ))}
+                        </div>
+                    </div>
+                )}
+            </main>
+
+            {/* Placeholder values */}
+            {varNote && (
+                <Modal title="Fill placeholders" onClose={() => setVarNote(null)}>
+                    <p className="modal-hint">Enter moves to the next field. Enter on the last field copies. Esc closes.</p>
+                    <form onSubmit={(e) => { e.preventDefault(); void finalizeCopy(varNote, varValues); }}>
+                        {varNote.vars.map((v, i) => (
+                            <div key={v} className="field">
+                                <label htmlFor={`var-${i}`}>{v}</label>
                                 <input
-                                    className="search-input"
-                                    placeholder="Search title, content, tags..."
-                                    value={search}
-                                    onChange={(e) => setSearch(e.target.value)}
+                                    id={`var-${i}`}
+                                    ref={(el) => { varInputRefs.current[i] = el; }}
+                                    data-autofocus={i === 0 ? '' : undefined}
+                                    value={varValues[v] ?? ''}
+                                    onChange={(e) => setVarValues((prev) => ({ ...prev, [v]: e.target.value }))}
+                                    onKeyDown={(e) => onVarKeyDown(e, i)}
+                                    placeholder={`Enter ${v}`}
+                                    autoComplete="off"
                                 />
                             </div>
-
-                            <div className="notes-grid">
-                                {filteredNotes.map((note) => (
-                                    <div
-                                        key={note.id}
-                                        className={`note-card ${note.is_pinned ? 'pinned' : ''}`}
-                                        onMouseEnter={() => setHoveredSnippet(note.id)}
-                                        onMouseLeave={() => setHoveredSnippet(null)}
-                                    >
-                                        <div className="card-top">
-                                            <h3>{note.title}</h3>
-                                            <div className="card-actions">
-                                                <button
-                                                    onClick={() => togglePin(note)}
-                                                    className={note.is_pinned ? 'orange-text' : ''}
-                                                    title="Toggle favorite"
-                                                >
-                                                    <Bookmark size={16} />
-                                                </button>
-
-                                                <button onClick={() => openEditNote(note)} title="Edit">
-                                                    <Edit3 size={16} />
-                                                </button>
-
-                                                <button onClick={() => deleteNote(note)} className="text-red" title="Delete">
-                                                    <Trash2 size={16} />
-                                                </button>
-                                            </div>
-                                        </div>
-
-                                        <p className="card-body">{note.content}</p>
-
-                                        <div className="card-bottom">
-                                            <div className="tag-list">
-                                                {(note.tags ?? []).map((t) => (
-                                                    <span key={t} className="tag-chip">{t}</span>
-                                                ))}
-                                            </div>
-
-                                            <button className="copy-action-btn" onClick={() => handleCopyRequest(note)}>
-                                                <Copy size={16} /> Copy
-                                            </button>
-                                        </div>
-
-                                        {hoveredSnippet === note.id && (
-                                            <div className="snippet-tooltip-preview">
-                                                <div className="snippet-tooltip-title">{note.title}</div>
-                                                <div className="snippet-tooltip-body">{note.content}</div>
-                                            </div>
-                                        )}
-                                    </div>
-                                ))}
-                            </div>
+                        ))}
+                        <div className="modal-actions">
+                            <button type="button" className="outline-btn" onClick={() => setVarNote(null)}>Cancel</button>
+                            <button type="submit" className="primary-btn"><Copy size={18} aria-hidden="true" /> Finalize &amp; copy</button>
                         </div>
-                    )}
-                </main>
+                    </form>
+                </Modal>
+            )}
 
-                {activeNoteForVars && (
-                    <div className="overlay" onClick={closeVarsModal}>
-                        <div className="variable-modal" onClick={(e) => e.stopPropagation()}>
+            {/* Create / edit */}
+            {editorOpen && (
+                <Modal title={editingNote ? 'Edit template' : 'New template'} onClose={closeEditor} backdropClose={false}>
+                    <form onSubmit={handleSaveNote}>
+                        <div className="field">
+                            <label htmlFor="edit-title">Title</label>
+                            <input id="edit-title" name="title" defaultValue={editingNote?.title ?? ''} required maxLength={LIMITS.TITLE} data-autofocus />
+                        </div>
+                        <div className="field">
+                            <label htmlFor="edit-tags">Tags (comma separated)</label>
+                            <input id="edit-tags" name="tags" defaultValue={(editingNote?.tags ?? []).join(', ')} placeholder="e.g. onboarding, billing, follow-up" />
+                        </div>
+                        <div className="field">
+                            <label htmlFor="edit-content">Content</label>
+                            <textarea
+                                id="edit-content" name="content" rows={10} required maxLength={LIMITS.CONTENT}
+                                defaultValue={editingNote?.content ?? ''}
+                                placeholder="Use variables like {{customer_name}}"
+                            />
+                        </div>
+                        {formError && <p className="auth-error" role="alert">{formError}</p>}
+                        <div className="modal-actions">
+                            <button type="button" className="outline-btn" onClick={closeEditor}>Cancel</button>
+                            <button type="submit" className="primary-btn" disabled={isSavingNote}>
+                                <Save size={18} aria-hidden="true" /> {isSavingNote ? 'Saving...' : 'Save'}
+                            </button>
+                        </div>
+                    </form>
+                </Modal>
+            )}
 
-                            <div className="modal-header">
-                                <h3>Press <b>Enter</b> to continue • <b>Esc</b> to close</h3>
-                                <button
-                                    className="icon-btn"
-                                    type="button"
-                                    onClick={closeVarsModal}
-                                    title="Close"
-                                >
-                                    <X size={18} />
-                                </button>
-                            </div>
+            {/* Delete confirmation */}
+            {deleteTarget && (
+                <Modal title="Delete template?" onClose={() => setDeleteTarget(null)}>
+                    <p>
+                        &ldquo;{deleteTarget.title}&rdquo; will be permanently deleted. This cannot be undone.
+                        Use Settings &rarr; Export first if you want a backup.
+                    </p>
+                    <div className="modal-actions">
+                        <button type="button" className="outline-btn" data-autofocus onClick={() => setDeleteTarget(null)}>Cancel</button>
+                        <button type="button" className="primary-btn danger-btn" onClick={confirmDelete}>Delete</button>
+                    </div>
+                </Modal>
+            )}
 
-                            <form
-                                className="variables-form"
-                                onSubmit={(e) => {
-                                    e.preventDefault();
-                                    finalizeCopy(
-                                        activeNoteForVars.id,
-                                        activeNoteForVars.content,
-                                        activeNoteForVars.usage_count ?? 0
-                                    );
-                                }}
-                            >
-                                {activeNoteForVars.vars.map((v, i) => (
-                                    <div key={v} className="variable-field">
-
-                                        <label>{v}</label>
-
-                                        <input
-                                            ref={(el) => (varInputRefs.current[i] = el)}
-                                            autoFocus={i === 0}
-                                            value={varValues[v] ?? ""}
-                                            onChange={(e) =>
-                                                setVarValues((prev) => ({
-                                                    ...prev,
-                                                    [v]: e.target.value,
-                                                }))
-                                            }
-                                            onKeyDown={(e) => handleVarKeyDown(e, i)}
-                                            placeholder={`Enter ${v}`}
-                                        />
-
-                                    </div>
-                                ))}
-
-                                <div className="variables-actions">
-                                    <button
-                                        type="button"
-                                        className="outline-btn"
-                                        onClick={closeVarsModal}
-                                    >
-                                        Cancel
-                                    </button>
-
-                                    <button className="primary-btn">
-                                        <Copy size={18} />
-                                        Finalize & Copy
-                                    </button>
-                                </div>
-                            </form>
+            {/* Quick email: draft is kept if you close it; cleared after a successful copy */}
+            {quickOpen && (
+                <Modal title="Quick Email" wide onClose={() => setQuickOpen(false)} backdropClose={false}>
+                    <div
+                        onKeyDown={(e) => {
+                            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                                e.preventDefault();
+                                void copyQuickEmail();
+                            }
+                        }}
+                    >
+                        <p className="modal-hint">Ctrl+Enter copies. Your draft is kept if you close this window.</p>
+                        <div className="field">
+                            <label htmlFor="quick-name">Customer name</label>
+                            <input id="quick-name" value={quickName} onChange={(e) => setQuickName(e.target.value)} placeholder="e.g. John" autoComplete="off" data-autofocus />
+                        </div>
+                        <div className="field">
+                            <label htmlFor="quick-body">Email body</label>
+                            <textarea id="quick-body" rows={7} value={quickBody} onChange={(e) => setQuickBody(e.target.value)} placeholder="Type your email message here..." />
+                        </div>
+                        <div className="field">
+                            <span className="field-label">Preview</span>
+                            <div className="email-preview" aria-live="polite">{quickPreview}</div>
+                        </div>
+                        <div className="modal-actions">
+                            <button type="button" className="link-btn" onClick={() => { setQuickName(''); setQuickBody(''); }}>Clear draft</button>
+                            <button type="button" className="outline-btn" onClick={() => setQuickOpen(false)}>Close</button>
+                            <button type="button" className="primary-btn" onClick={copyQuickEmail}>
+                                <Copy size={18} aria-hidden="true" /> Copy full email
+                            </button>
                         </div>
                     </div>
-                )}
+                </Modal>
+            )}
 
-                {isDrawerOpen && (
-                    <div className="overlay" onClick={closeDrawer}>
-                        <div className="variable-modal" onClick={(e) => e.stopPropagation()}>
-                            <div className="modal-header">
-                                <h2>{editingNote ? 'Edit Template' : 'New Template'}</h2>
-                                <button className="icon-btn" onClick={closeDrawer} type="button">
-                                    <X size={18} />
-                                </button>
-                            </div>
-
-                            <form onSubmit={handleSaveNote}>
-                                <div className="field">
-                                    <label>Title</label>
-                                    <input name="title" defaultValue={editingNote?.title ?? ''} required />
-                                </div>
-
-                                <div className="field">
-                                    <label>Tags (comma separated)</label>
-                                    <input
-                                        name="tags"
-                                        defaultValue={(editingNote?.tags ?? []).join(', ')}
-                                        placeholder="e.g. onboarding, billing, follow-up"
-                                    />
-                                </div>
-
-                                <div className="field">
-                                    <label>Content</label>
-                                    <textarea
-                                        name="content"
-                                        rows={10}
-                                        defaultValue={editingNote?.content ?? ''}
-                                        placeholder="Use variables like {{customer_name}}"
-                                        required
-                                    />
-                                </div>
-
-                                <div style={{ display: 'flex', gap: 10, marginTop: 14 }}>
-                                    <button type="button" className="outline-btn" onClick={closeDrawer}>Cancel</button>
-                                    <button type="submit" className="primary-btn" disabled={isSavingNote}>
-                                        <Save size={18} /> {isSavingNote ? 'Saving...' : 'Save'}
-                                    </button>
-                                </div>
-                            </form>
-                        </div>
+            {/* Tags dialog (mobile bottom bar) */}
+            {tagsDialogOpen && (
+                <Modal title="Filter by tag" onClose={() => setTagsDialogOpen(false)}>
+                    <TagList
+                        tags={allTags}
+                        selectedTags={selectedTags}
+                        onToggle={(k) => { toggleTag(k); }}
+                        onClear={clearTags}
+                        showHeader={false}
+                    />
+                    <div className="modal-actions">
+                        {selectedTags.length > 0 && <button type="button" className="link-btn" onClick={clearTags}>Clear ({selectedTags.length})</button>}
+                        <button type="button" className="primary-btn" onClick={() => setTagsDialogOpen(false)}>Done</button>
                     </div>
-                )}
+                </Modal>
+            )}
 
-                {isQuickEmailOpen && (
-                    <div className="overlay">
-                        <div className="variable-modal quick-email-modal" onClick={(e) => e.stopPropagation()}>
-                            <div className="modal-header">
-                                <h2>Quick Email</h2>
-                                <button className="icon-btn" onClick={closeQuickEmail} type="button">
-                                    <X size={18} />
-                                </button>
-                            </div>
-
-                            <div className="quick-email-form">
-                                <div className="field">
-                                    <label>Customer Name</label>
-                                    <input
-                                        value={quickCustomerName}
-                                        onChange={(e) => setQuickCustomerName(e.target.value)}
-                                        placeholder="e.g. John"
-                                    />
-                                </div>
-
-                                <div className="field">
-                                    <label>Email Body</label>
-                                    <textarea
-                                        rows={8}
-                                        value={quickBody}
-                                        onChange={(e) => setQuickBody(e.target.value)}
-                                        placeholder="Type your email message here..."
-                                    />
-                                </div>
-
-                                <div className="field">
-                                    <label>Preview</label>
-
-                                    <div className="email-preview">
-                                        {buildQuickEmailText()}
-                                    </div>
-                                </div>
-
-                                <div className="quick-email-actions">
-                                    <button type="button" className="outline-btn" onClick={closeQuickEmail}>
-                                        Cancel
-                                    </button>
-
-                                    <button type="button" className="primary-btn" onClick={copyQuickEmail}>
-                                        <Copy size={18} /> Copy Full Email
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
+            <div className="toast-region" role="status" aria-live="polite">
+                {toasts.map((t) => (
+                    <div key={t.id} className={`toast ${t.kind === 'error' ? 'error' : ''}`}>
+                        {t.kind === 'error' ? <AlertCircle size={16} aria-hidden="true" /> : <CheckCircle size={16} aria-hidden="true" />}
+                        {t.message}
                     </div>
-                )}
-
-                {showToast && (
-                    <div className="toast">
-                        <CheckCircle size={16} /> Copied to clipboard! 🍊
-                    </div>
-                )}
+                ))}
             </div>
-
-            <style jsx global>{`
-        :root {
-          --bg: #fffaf5;
-          --side: #ffffff;
-          --card: #ffffff;
-          --text: #2d3748;
-          --dim: #718096;
-          --border: #edf2f7;
-          --in: #ffffff;
-        }
-        .dark {
-          --bg: #0b0e14;
-          --side: #151921;
-          --card: #1c212c;
-          --text: #e2e8f0;
-          --dim: #94a3b8;
-          --border: #2d3748;
-          --in: #0b0e14;
-        }
-        body {
-          margin: 0;
-          font-family: Arial, sans-serif;
-          background: var(--bg);
-          color: var(--text);
-        }
-        .app-shell {
-          min-height: 100vh;
-          background: var(--bg);
-          color: var(--text);
-        }
-        .sidebar {
-          width: 260px;
-          height: 100vh;
-          position: fixed;
-          background: var(--side);
-          border-right: 1px solid var(--border);
-          padding: 25px;
-          transition: 0.3s;
-          z-index: 100;
-          box-sizing: border-box;
-        }
-        .sidebar.collapsed {
-          width: 80px;
-          padding: 25px 10px;
-        }
-        .logo-container {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 10px;
-          margin-bottom: 40px;
-        }
-        .logo {
-          font-weight: 900;
-          font-size: 22px;
-          color: #f97316;
-          font-style: italic;
-        }
-        .logo span {
-          color: #111827;
-        }
-        .dark .logo span {
-          color: #e2e8f0;
-        }
-        .collapse-toggle {
-          border: none;
-          background: transparent;
-          cursor: pointer;
-          color: var(--dim);
-          padding: 8px;
-          border-radius: 10px;
-        }
-        .nav-group {
-          display: flex;
-          flex-direction: column;
-          gap: 10px;
-        }
-        .nav-divider {
-          height: 1px;
-          background: var(--border);
-          margin: 8px 0;
-        }
-        .nav-btn {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-          width: 100%;
-          padding: 12px;
-          border: none;
-          background: transparent;
-          border-radius: 12px;
-          cursor: pointer;
-          color: var(--dim);
-          font-weight: 700;
-        }
-        .nav-btn.active {
-          color: white;
-          background: #f97316;
-        }
-        .logout-red {
-          color: #ef4444;
-          margin-top: 20px;
-        }
-        .main-content {
-          margin-left: 260px;
-          padding: 60px;
-          transition: 0.3s;
-        }
-        .main-content.expanded {
-          margin-left: 80px;
-        }
-        .main-header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 16px;
-          margin-bottom: 18px;
-        }
-        .view-title {
-          margin: 0;
-          font-size: 28px;
-          letter-spacing: 0.5px;
-        }
-        .orange-text {
-          color: #f97316;
-        }
-        .primary-btn {
-          background: #f97316;
-          color: white;
-          border: none;
-          padding: 12px 16px;
-          border-radius: 14px;
-          font-weight: 800;
-          cursor: pointer;
-          display: flex;
-          align-items: center;
-          gap: 10px;
-        }
-        .primary-btn:disabled {
-          opacity: 0.6;
-          cursor: not-allowed;
-        }
-        .outline-btn {
-          border: 2px solid var(--border);
-          background: transparent;
-          color: var(--text);
-          padding: 12px 16px;
-          border-radius: 14px;
-          font-weight: 800;
-          cursor: pointer;
-          display: flex;
-          align-items: center;
-          gap: 10px;
-        }
-        .cursor-pointer { cursor: pointer; }
-        .icon-btn {
-          border: 1px solid var(--border);
-          background: transparent;
-          color: var(--text);
-          width: 36px;
-          height: 36px;
-          border-radius: 12px;
-          cursor: pointer;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-        }
-        .search-box {
-          position: relative;
-          margin: 18px 0 26px;
-        }
-        .search-icon {
-          position: absolute;
-          left: 14px;
-          top: 12px;
-          color: var(--dim);
-        }
-        .search-input {
-          width: 100%;
-          padding: 12px 14px 12px 44px;
-          border-radius: 14px;
-          border: 2px solid var(--border);
-          background: var(--in);
-          color: var(--text);
-          outline: none;
-          box-sizing: border-box;
-        }
-        .notes-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-          gap: 18px;
-        }
-        .note-card {
-          background: var(--card);
-          border: 1px solid var(--border);
-          padding: 20px;
-          border-radius: 24px;
-          position: relative;
-          overflow: visible;
-        }
-        .note-card.pinned {
-          border-top: 5px solid #f97316;
-        }
-        .snippet-tooltip-preview {
-        position: absolute;
-        top: 0;
-        left: calc(100% + 12px);
-        width: max-content;
-        min-width: 200px;
-        max-height: 450px;
-        height: auto;
-        max-height: 500px;
-        overflow: hidden;
-        border: 1px solid var(--border);
-        border-radius: 16px;
-        background: var(--side);
-        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
-        z-index: 80;
-        pointer-events: none;
-        display: flex;
-        flex-direction: column;
-        }
-
-        .snippet-tooltip-title {
-        padding: 12px 14px;
-        font-size: 13px;
-        font-weight: 800;
-        color: #f97316;
-        border-bottom: 1px solid var(--border);
-        background: var(--card);
-        }
-
-        .snippet-tooltip-body {
-        padding: 14px;
-        white-space: pre-wrap;
-        word-break: break-word;
-        line-height: 1.55;
-        color: var(--text);
-        max-height: 260px;
-        overflow-y: auto;
-        }
-        .card-top {
-          display: flex;
-          align-items: flex-start;
-          justify-content: space-between;
-          gap: 12px;
-        }
-        .card-actions {
-          display: flex;
-          gap: 8px;
-        }
-        .card-actions button {
-          border: none;
-          background: transparent;
-          cursor: pointer;
-          color: var(--dim);
-          padding: 6px;
-          border-radius: 10px;
-        }
-        .card-actions .text-red { color: #ef4444; }
-        .card-actions .orange-text { color: #f97316; }
-        .card-body {
-          margin: 12px 0 16px;
-          color: var(--dim);
-          white-space: pre-wrap;
-          overflow: hidden;
-          display: -webkit-box;
-          -webkit-line-clamp: 6;
-          -webkit-box-orient: vertical;
-        }
-        .card-bottom {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 12px;
-        }
-        .tag-list {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 8px;
-        }
-        .tag-chip {
-          font-size: 11px;
-          padding: 6px 10px;
-          border-radius: 999px;
-          border: 1px solid var(--border);
-          color: var(--dim);
-        }
-        .copy-action-btn {
-          background: #f97316;
-          color: white;
-          border: none;
-          padding: 10px 14px;
-          border-radius: 12px;
-          font-weight: 800;
-          cursor: pointer;
-          display: flex;
-          align-items: center;
-          gap: 10px;
-        }
-        .toast {
-          position: fixed;
-          bottom: 30px;
-          left: 50%;
-          transform: translateX(-50%);
-          background: #10b981;
-          color: white;
-          padding: 12px 24px;
-          border-radius: 50px;
-          display: flex;
-          align-items: center;
-          gap: 10px;
-          font-weight: 800;
-          z-index: 2000;
-        }
-        .overlay {
-          position: fixed;
-          inset: 0;
-          background: rgba(0,0,0,0.45);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          z-index: 1500;
-          padding: 20px;
-        }
-
-        .variables-form {
-        display: flex;
-        flex-direction: column;
-        gap: 18px;
-        }
-
-        .variable-field {
-        display: block;
-        width: 100%;
-        }
-
-        .variable-field label {
-        display: block;
-        width: 100%;
-        font-size: 14px;
-        font-weight: 800;
-        color: #f97316;
-        margin-bottom: 12px;
-        line-height: 1.2;
-        }
-
-        .variable-field input {
-        display: block;
-        width: 100%;
-        padding: 12px 14px;
-        border-radius: 14px;
-        border: 2px solid var(--border);
-        background: var(--in);
-        color: var(--text);
-        font-size: 14px;
-        outline: none;
-        box-sizing: border-box;
-        transition: border 0.15s ease;
-        }
-
-        .variable-field input:focus {
-        border-color: #f97316;
-        }
-
-        .variables-actions {
-        display: flex;
-        justify-content: flex-end;
-        gap: 12px;
-        margin-top: 32px;
-        }
-
-        .variables-hint {
-        font-size: 12px;
-        color: var(--dim);
-        text-align: center;
-        }
-        .variable-modal {
-          width: 100%;
-          max-width: 520px;
-          background: var(--card);
-          border: 1px solid var(--border);
-          border-radius: 24px;
-          padding: 32px;
-          box-sizing: border-box;
-        }
-        .modal-header {
-          display: flex;
-          align-items: center;
-          justify-content: space-between;
-          gap: 10px;
-          margin-bottom: 24px;
-        }
-        .modal-header h2 {
-          margin: 0;
-        }
-        .wide {
-          width: 100%;
-          justify-content: center;
-        }
-        .settings-card {
-          background: var(--card);
-          border: 1px solid var(--border);
-          border-radius: 24px;
-          padding: 18px;
-          max-width: 760px;
-        }
-        .setting-item {
-          padding: 14px 6px;
-        }
-        .border-top {
-          border-top: 1px solid var(--border);
-          margin-top: 14px;
-          padding-top: 18px;
-        }
-        .field-label {
-          display: block;
-          font-size: 12px;
-          font-weight: 900;
-          margin-bottom: 10px;
-        }
-        .sig-textarea {
-          width: 100%;
-          padding: 12px;
-          border-radius: 14px;
-          border: 2px solid var(--border);
-          background: var(--in);
-          color: var(--text);
-          outline: none;
-          resize: vertical;
-          box-sizing: border-box;
-        }
-        .action-row {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 12px;
-        }
-
-        .quick-email-modal {
-        max-width: 640px;
-        }
-
-        .quick-email-form {
-        display: flex;
-        flex-direction: column;
-        gap: 14px;
-        }
-
-        .quick-email-form .field {
-        margin-bottom: 0;
-        }
-
-        .quick-email-form .field label {
-        display: block;
-        font-size: 12px;
-        font-weight: 800;
-        color: #f97316;
-        margin-bottom: 8px;
-        }
-
-        .quick-email-form input,
-        .quick-email-form textarea {
-        display: block;
-        width: 100%;
-        box-sizing: border-box;
-        }
-
-        .quick-email-form textarea {
-        min-height: 140px;
-        resize: vertical;
-        line-height: 1.5;
-        }
-
-        .quick-email-actions {
-        display: flex;
-        gap: 12px;
-        justify-content: flex-end;
-        flex-wrap: wrap;
-        margin-top: 6px;
-        }
-
-        .email-preview {
-        width: 100%;
-        min-height: 160px;
-        padding: 14px;
-        border-radius: 14px;
-        border: 2px solid var(--border);
-        background: var(--bg);
-        color: var(--text);
-        white-space: pre-wrap;
-        line-height: 1.6;
-        font-size: 14px;
-        overflow-y: auto;
-        box-sizing: border-box;
-        }
-
-        .field {
-            margin-bottom: 12px;
-          }
-          .field label {
-            display: block;
-            font-size: 11px;
-            font-weight: 700;
-            color: #f97316;
-            text-transform: uppercase;
-            margin-bottom: 8px;
-          }
-          .field input, .field textarea {
-            width: 100%;
-            padding: 14px;
-            border-radius: 12px;
-            border: 2px solid var(--border);
-            background: var(--bg);
-            color: var(--text);
-            outline: none;
-            box-sizing: border-box;
-          }
-      `}</style>
-        </>
+        </div>
     );
 }
